@@ -16,6 +16,7 @@ layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     float _pad3;
     uint point_light_count;
     uint spot_light_count;
+    mat4 light_view_projection;
 } scene_uniforms;
 
 layout(std140, set = 1, binding = 0) uniform ModelUniform {
@@ -38,13 +39,51 @@ layout(set = 2, binding = 0) uniform sampler2D albedoTextures[16];
 layout(set = 2, binding = 1) uniform sampler2D specularTextures[16];
 layout(set = 2, binding = 2) uniform sampler2D emissiveTextures[16];
 
+layout(set = 3, binding = 0) uniform sampler2DShadow shadowMap;
+
 layout(push_constant) uniform PushConstants {
     int albedoIndex;
     int specularIndex;
     int emissiveIndex;
     int useNontrivialSampling;
     float time;
+    int receiveShadows;
 } pc;
+
+float sampleShadow(vec3 worldPos)
+{
+    vec4 lightSpacePos =
+        scene_uniforms.light_view_projection * vec4(worldPos, 1.0);
+
+    vec3 projCoords = lightSpacePos.xyz / lightSpacePos.w;
+
+    // В Vulkan преобразуем только X и Y.
+    projCoords.xy = projCoords.xy * 0.5 + 0.5;
+
+    if (projCoords.x < 0.0 || projCoords.x > 1.0 ||
+        projCoords.y < 0.0 || projCoords.y > 1.0 ||
+        projCoords.z < 0.0 || projCoords.z > 1.0)
+    {
+        return 1.0;
+    }
+
+    vec3 normal = normalize(fragNormal);
+    vec3 lightDir = normalize(-scene_uniforms.directional_light_direction);
+
+    float NdotL = max(dot(normal, lightDir), 0.0);
+
+    float bias = max(
+        0.0015 * (1.0 - NdotL),
+        0.0002
+    );
+
+    float shadow = texture(
+        shadowMap,
+        vec3(projCoords.xy, projCoords.z - bias)
+    );
+
+    return shadow;
+}
 
 void main() {
     vec2 uv = fragTexCoord;
@@ -78,8 +117,12 @@ void main() {
         vec3 H = normalize(L + V);
         float NdotH = max(dot(N, H), 0.0);
         float spec = (NdotL > 0.0) ? pow(NdotH, max(model_uniforms.alpha, 1.0)) : 0.0;
-        diffuseSum  += scene_uniforms.directional_light_color * NdotL * baseColor;
-        specularSum += scene_uniforms.directional_light_color * spec * model_uniforms.specular * specTex;
+        float shadowFactor = 1.0;
+        if (pc.receiveShadows != 0 && NdotL > 0.0) {
+            shadowFactor = sampleShadow(fragWorldPos);
+        }
+        diffuseSum  += scene_uniforms.directional_light_color * NdotL * shadowFactor * baseColor;
+        specularSum += scene_uniforms.directional_light_color * spec * shadowFactor * model_uniforms.specular * specTex;
     }
 
     for (uint i = 0u; i < scene_uniforms.point_light_count; ++i) {

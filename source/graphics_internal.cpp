@@ -389,7 +389,7 @@ Context context;
 bool initialize(GLFWwindow* const window) {
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0))
 				 .request_validation_layers()
 				 .build();
 
@@ -408,6 +408,8 @@ bool initialize(GLFWwindow* const window) {
 
 	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
 						 .require_present()
+						 .set_minimum_version(1, 3)
+						 .set_required_features_13({ .dynamicRendering = true })
 						 .select();
 	if (!pds_result) {
 		std::cerr << pds_result.error().message() << '\n';
