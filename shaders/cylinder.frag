@@ -35,9 +35,9 @@ struct Spotlight {
 layout(std430, set = 0, binding = 1) readonly buffer PointLights { PointLight point_lights[]; };
 layout(std430, set = 0, binding = 2) readonly buffer Spotlights   { Spotlight  spot_lights[];  };
 
-layout(set = 2, binding = 0) uniform sampler2D albedoTextures[16];
-layout(set = 2, binding = 1) uniform sampler2D specularTextures[16];
-layout(set = 2, binding = 2) uniform sampler2D emissiveTextures[16];
+layout(set = 2, binding = 0) uniform sampler2D albedoTextures[2];
+layout(set = 2, binding = 1) uniform sampler2D specularTextures[2];
+layout(set = 2, binding = 2) uniform sampler2D emissiveTextures[2];
 
 layout(set = 3, binding = 0) uniform sampler2DShadow shadowMap;
 
@@ -67,22 +67,15 @@ float sampleShadow(vec3 worldPos)
         return 1.0;
     }
 
-    vec3 normal = normalize(fragNormal);
-    vec3 lightDir = normalize(-scene_uniforms.directional_light_direction);
-
-    float NdotL = max(dot(normal, lightDir), 0.0);
-
-    float bias = max(
-        0.0015 * (1.0 - NdotL),
-        0.0002
-    );
-
-    float shadow = texture(
-        shadowMap,
-        vec3(projCoords.xy, projCoords.z - bias)
-    );
-
-    return shadow;
+    vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+    float visibility = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 uv = projCoords.xy + vec2(x, y) * texel;
+            visibility += texture(shadowMap, vec3(uv, projCoords.z - 0.00005));
+        }
+    }
+    return visibility / 9.0;
 }
 
 void main() {
@@ -93,16 +86,18 @@ void main() {
         uv.y += cos(uv.x * 12.0 + pc.time * 2.0) * 0.15;
     }
 
-    vec3 albedoTex = texture(albedoTextures[pc.albedoIndex], uv).rgb;
+    vec3 albedoTex = pc.albedoIndex == 0
+        ? texture(albedoTextures[0], uv).rgb
+        : texture(albedoTextures[1], uv).rgb;
     vec3 baseColor = albedoTex * model_uniforms.albedo;
 
     vec3 specTex = vec3(1.0);
     if (pc.specularIndex >= 0)
-        specTex = texture(specularTextures[pc.specularIndex], uv).rgb;
+        specTex = texture(specularTextures[0], uv).rgb;
 
     vec3 emissive = vec3(0.0);
     if (pc.emissiveIndex >= 0)
-        emissive = texture(emissiveTextures[pc.emissiveIndex], uv).rgb;
+        emissive = texture(emissiveTextures[0], uv).rgb;
 
     vec3 N = normalize(fragNormal);
     vec3 V = normalize(scene_uniforms.camera_position - fragWorldPos);

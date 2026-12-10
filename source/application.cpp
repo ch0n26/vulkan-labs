@@ -13,6 +13,7 @@
 
 #include "lodepng.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -29,8 +30,8 @@ namespace application {
         constexpr int MAX_POINT_LIGHTS = 16;
         constexpr int MAX_SPOT_LIGHTS = 16;
         constexpr int MAX_OBJECTS = 3;
-        constexpr int MAX_TEXTURES = 16;
-        constexpr uint32_t SHADOW_MAP_SIZE = 4096;
+        constexpr int MAX_TEXTURES = 2;
+        constexpr uint32_t SHADOW_MAP_SIZE = 2048;
 
         // ============================================================
         //  Структуры
@@ -71,6 +72,8 @@ namespace application {
             uint32_t  _pad4[2] = { 0, 0 };
             glm::mat4 light_view_projection;
         };
+
+        static_assert(offsetof(SceneUniforms, light_view_projection) == 144);
 
         struct ModelUniform {
             glm::mat4 model;
@@ -222,7 +225,7 @@ namespace application {
 
         float camera_yaw = 0.0f;
         float camera_pitch = 20.0f;
-        float camera_distance = 6.0f;
+        float camera_distance = 8.0f;
         float camera_fov = 45.0f;
 
         glm::vec3 ambient_light{ 0.1f };
@@ -232,9 +235,9 @@ namespace application {
         std::vector<PointLight> point_lights;
         std::vector<Spotlight> spot_lights;
 
-        float g_shadow_ortho_size = 15.0f;
-        float g_shadow_bias_constant = 0.008f;
-        float g_shadow_bias_slope = 2.0f;
+        float g_shadow_ortho_size = 8.0f;
+        float g_shadow_bias_constant = 1.25f;
+        float g_shadow_bias_slope = 1.75f;
         bool  g_shadow_initialized = false;
 
         // ============================================================
@@ -350,6 +353,7 @@ namespace application {
             vmaCreateBuffer(graphics::internal::context.allocator, &stagingInfo, &stagingAllocInfo, &stagingBuffer, &stagingAllocation, nullptr);
             vmaMapMemory(graphics::internal::context.allocator, stagingAllocation, &stagingData);
             memcpy(stagingData, data, static_cast<size_t>(size));
+            vmaFlushAllocation(graphics::internal::context.allocator, stagingAllocation, 0, VK_WHOLE_SIZE);
             vmaUnmapMemory(graphics::internal::context.allocator, stagingAllocation);
 
             VkBufferCreateInfo bufferInfo{};
@@ -369,16 +373,8 @@ namespace application {
             vmaDestroyBuffer(graphics::internal::context.allocator, stagingBuffer, stagingAllocation);
         }
 
-        void flushBuffer(VmaAllocation alloc) {
-            if (alloc == VK_NULL_HANDLE) return;
-            VmaAllocationInfo info{};
-            vmaGetAllocationInfo(graphics::internal::context.allocator, alloc, &info);
-            VkMappedMemoryRange range{};
-            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            range.memory = info.deviceMemory;
-            range.offset = info.offset;
-            range.size = VK_WHOLE_SIZE;
-            vkFlushMappedMemoryRanges(graphics::internal::context.device, 1, &range);
+        void flushBuffer(VmaAllocation allocation) {
+            vmaFlushAllocation(graphics::internal::context.allocator, allocation, 0, VK_WHOLE_SIZE);
         }
 
         bool createTextureFromPixels(const std::vector<unsigned char>& pixels, unsigned width, unsigned height, Texture& outTexture) {
@@ -417,6 +413,7 @@ namespace application {
             vmaCreateBuffer(graphics::internal::context.allocator, &bufferInfo, &stagingAllocInfo, &stagingBuffer, &stagingAllocation, nullptr);
             vmaMapMemory(graphics::internal::context.allocator, stagingAllocation, &stagingData);
             memcpy(stagingData, pixels.data(), static_cast<size_t>(imageSize));
+            vmaFlushAllocation(graphics::internal::context.allocator, stagingAllocation, 0, VK_WHOLE_SIZE);
             vmaUnmapMemory(graphics::internal::context.allocator, stagingAllocation);
 
             executeOneShotCommands([&](VkCommandBuffer cmd) {
@@ -555,6 +552,10 @@ namespace application {
                     0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)));
             }
 
+            // Keep the triangle winding consistent with the outward normals.
+            for (size_t i = 0; i < vertices.size(); i += 3) {
+                std::swap(vertices[i + 1], vertices[i + 2]);
+            }
             return vertices;
         }
 
@@ -569,11 +570,11 @@ namespace application {
             glm::vec3 c(0.45f, 0.45f, 0.45f);
             return {
                 { {-halfExtent, 0, -halfExtent}, c, n, {0,0} },
-                { { halfExtent, 0, -halfExtent}, c, n, {1,0} },
-                { { halfExtent, 0,  halfExtent}, c, n, {1,1} },
+                { { halfExtent, 0,  halfExtent}, c, n, {5,5} },
+                { { halfExtent, 0, -halfExtent}, c, n, {5,0} },
                 { {-halfExtent, 0, -halfExtent}, c, n, {0,0} },
-                { { halfExtent, 0,  halfExtent}, c, n, {1,1} },
-                { {-halfExtent, 0,  halfExtent}, c, n, {0,1} },
+                { {-halfExtent, 0,  halfExtent}, c, n, {0,5} },
+                { { halfExtent, 0,  halfExtent}, c, n, {5,5} },
             };
         }
 
@@ -583,6 +584,19 @@ namespace application {
 
         bool createShadowMap() {
             VkDevice device = graphics::internal::context.device;
+
+            const VkFormatFeatureFlags2 requiredFeatures =
+                VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+            VkFormatProperties3 formatFeatures{ VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+            VkFormatProperties2 properties{ VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &formatFeatures };
+            vkGetPhysicalDeviceFormatProperties2(graphics::internal::context.physical_device,
+                g_shadow.format, &properties);
+            if ((formatFeatures.optimalTilingFeatures & requiredFeatures) != requiredFeatures) {
+                std::cerr << "D32_SFLOAT does not support depth attachment and shadow comparison\n";
+                return false;
+            }
 
             VkImageCreateInfo imageInfo{};
             imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -622,8 +636,8 @@ namespace application {
 
             VkSamplerCreateInfo samplerInfo{};
             samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-            samplerInfo.magFilter = VK_FILTER_LINEAR;
-            samplerInfo.minFilter = VK_FILTER_LINEAR;
+            samplerInfo.magFilter = VK_FILTER_NEAREST;
+            samplerInfo.minFilter = VK_FILTER_NEAREST;
             samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
             samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
             samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
@@ -685,7 +699,7 @@ namespace application {
             raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
             raster.polygonMode = VK_POLYGON_MODE_FILL;
             raster.cullMode = VK_CULL_MODE_NONE;
-            raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
+            raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
             raster.depthBiasEnable = VK_TRUE;
             raster.lineWidth = 1.0f;
 
@@ -805,7 +819,7 @@ namespace application {
             raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
             raster.polygonMode = VK_POLYGON_MODE_FILL;
             raster.cullMode = VK_CULL_MODE_BACK_BIT;
-            raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
+            raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
             raster.lineWidth = 1.0f;
 
             VkPipelineMultisampleStateCreateInfo multisample{};
@@ -968,7 +982,7 @@ namespace application {
         bool createDescriptorSets() {
             VkDevice device = graphics::internal::context.device;
 
-            VkDescriptorPoolSize poolSizes[5]{};
+            VkDescriptorPoolSize poolSizes[4]{};
             poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             poolSizes[0].descriptorCount = 2;
             poolSizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
@@ -977,12 +991,10 @@ namespace application {
             poolSizes[2].descriptorCount = 2;
             poolSizes[3].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             poolSizes[3].descriptorCount = 3 * MAX_TEXTURES + 1;
-            poolSizes[4].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            poolSizes[4].descriptorCount = 1;
 
             VkDescriptorPoolCreateInfo poolInfo{};
             poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            poolInfo.poolSizeCount = 5;
+            poolInfo.poolSizeCount = 4;
             poolInfo.pPoolSizes = poolSizes;
             poolInfo.maxSets = 5;
             if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &vk_descriptor_pool) != VK_SUCCESS) {
@@ -1165,7 +1177,7 @@ namespace application {
 
             float yaw = glm::radians(camera_yaw);
             float pitch = glm::radians(glm::clamp(camera_pitch, -85.0f, 85.0f));
-            glm::vec3 target(0.0f);
+            glm::vec3 target(-0.8f, 0.0f, 0.0f);
             glm::vec3 camPos = target + camera_distance * glm::vec3(
                 cosf(pitch) * sinf(yaw),
                 sinf(pitch),
@@ -1175,8 +1187,9 @@ namespace application {
             glm::mat4 proj = glm::perspective(glm::radians(camera_fov), aspect, 0.1f, 100.0f);
             proj[1][1] *= -1.0f;
 
-            glm::vec3 lightDir = glm::normalize(directional_direction);
-            glm::vec3 lightPos = -lightDir * 50.0f;
+            const glm::vec3 lightDir = glm::dot(directional_direction, directional_direction) > 1e-8f
+                ? glm::normalize(directional_direction) : glm::vec3(0.0f, -1.0f, 0.0f);
+            glm::vec3 lightPos = -lightDir * 25.0f;
             glm::vec3 up = std::abs(glm::dot(lightDir, glm::vec3(0, 1, 0))) > 0.99f
                 ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0);
 
@@ -1184,12 +1197,12 @@ namespace application {
             glm::mat4 lightOrtho = glm::ortho(
                 -g_shadow_ortho_size, g_shadow_ortho_size,
                 -g_shadow_ortho_size, g_shadow_ortho_size,
-                1.0f, 150.0f);
+                1.0f, 50.0f);
 
             SceneUniforms su{};
             su.view_projection = proj * view;
             su.camera_position = camPos;
-            su.directional_light_direction = directional_direction;
+            su.directional_light_direction = lightDir;
             su.directional_light_color = directional_color;
             su.ambient_light = ambient_light;
             su.point_light_count = static_cast<uint32_t>(point_lights.size());
@@ -1308,13 +1321,13 @@ namespace application {
         if (!createShadowPipeline()) return false;
         if (!createDescriptorSets()) return false;
 
-        obj1.position = glm::vec3(1.8f, 1.0f, 0.0f);
+        obj1.position = glm::vec3(1.8f, 0.0f, 0.0f);
         obj1.albedo = glm::vec3(1.0f, 0.6f, 0.3f);
         obj1.specular = glm::vec3(1.0f);
         obj1.alpha = 64.0f;
         obj1.albedoIndex = 0;
 
-        obj2.position = glm::vec3(-1.8f, 1.0f, 0.0f);
+        obj2.position = glm::vec3(-1.8f, 0.0f, 0.0f);
         obj2.albedo = glm::vec3(0.3f, 0.6f, 1.0f);
         obj2.specular = glm::vec3(0.8f);
         obj2.alpha = 32.0f;
@@ -1386,7 +1399,10 @@ namespace application {
     // ============================================================
 
     void update(double) {
+        ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(355.0f, 470.0f), ImGuiCond_FirstUseEver);
         ImGui::Begin("Lab 4: Shadow Mapping");
+        ImGui::PushItemWidth(175.0f);
 
         if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::SliderFloat("Yaw", &camera_yaw, -180.0f, 180.0f, "%.1f");
@@ -1396,14 +1412,14 @@ namespace application {
             if (ImGui::Button("Reset camera")) {
                 camera_yaw = 0.0f;
                 camera_pitch = 20.0f;
-                camera_distance = 6.0f;
+                camera_distance = 8.0f;
                 camera_fov = 45.0f;
             }
         }
 
         if (ImGui::CollapsingHeader("Shadow Mapping", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::SliderFloat("Orthographic area", &g_shadow_ortho_size, 2.0f, 20.0f);
-            ImGui::SliderFloat("Depth bias", &g_shadow_bias_constant, 0.0f, 5.0f, "%.4f");
+            ImGui::SliderFloat("Ortho half-extent", &g_shadow_ortho_size, 2.0f, 20.0f);
+            ImGui::SliderFloat("Depth bias constant", &g_shadow_bias_constant, 0.0f, 5.0f, "%.4f");
             ImGui::SliderFloat("Depth bias slope", &g_shadow_bias_slope, 0.0f, 20.0f);
         }
 
@@ -1416,7 +1432,7 @@ namespace application {
         }
 
         auto drawObjectUI = [&](const char* name, ObjectState& o) {
-            if (ImGui::CollapsingHeader(name, ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (ImGui::CollapsingHeader(name)) {
                 ImGui::PushID(name);
                 ImGui::DragFloat3("Position", &o.position.x, 0.05f);
                 ImGui::DragFloat3("Rotation", &o.rotation.x, 1.0f);
@@ -1466,6 +1482,7 @@ namespace application {
             if (ImGui::Button("Clear spot lights")) spot_lights.clear();
         }
 
+        ImGui::PopItemWidth();
         ImGui::End();
 
         updateSceneUniforms();
@@ -1492,7 +1509,7 @@ namespace application {
         toDepth.oldLayout = g_shadow_initialized
             ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
             : VK_IMAGE_LAYOUT_UNDEFINED;
-        toDepth.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        toDepth.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         toDepth.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toDepth.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toDepth.image = g_shadow.image;
@@ -1502,16 +1519,19 @@ namespace application {
         toDepth.subresourceRange.baseArrayLayer = 0;
         toDepth.subresourceRange.layerCount = 1;
         toDepth.srcAccessMask = g_shadow_initialized ? VK_ACCESS_SHADER_READ_BIT : 0;
-        toDepth.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        toDepth.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        constexpr VkPipelineStageFlags depthStages =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
         vkCmdPipelineBarrier(cmd,
             g_shadow_initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+            depthStages,
             0, 0, nullptr, 0, nullptr, 1, &toDepth);
 
         VkRenderingAttachmentInfo depthAttachment{};
         depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         depthAttachment.imageView = g_shadow.view;
-        depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         depthAttachment.clearValue.depthStencil = { 1.0f, 0 };
@@ -1553,12 +1573,12 @@ namespace application {
         vkCmdEndRendering(cmd);
 
         VkImageMemoryBarrier toSample = toDepth;
-        toSample.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        toSample.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         toSample.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         toSample.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         toSample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cmd,
-            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            depthStages,
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             0, 0, nullptr, 0, nullptr, 1, &toSample);
 

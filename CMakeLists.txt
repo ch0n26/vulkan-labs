@@ -1,11 +1,12 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.23)
 include(FetchContent)
 
 project(vulkan-starter-app LANGUAGES C CXX)
 
 add_executable(${PROJECT_NAME} source/main.cpp source/graphics_internal.cpp source/application.cpp source/lodepng.cpp)
+target_compile_definitions(${PROJECT_NAME} PRIVATE GLFW_INCLUDE_NONE)
 
-if(LINUX)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 elseif(APPLE)
 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
@@ -54,7 +55,7 @@ FetchContent_Declare(
 	GIT_TAG 1.0.1
 )
 
-find_package(Vulkan REQUIRED)
+find_package(Vulkan 1.4.321 REQUIRED)
 
 set(GLFW_LIBRARY_TYPE STATIC)
 set(GLFW_BUILD_EXAMPLES OFF)
@@ -88,30 +89,21 @@ target_sources(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}/imgui_demo.cpp
 )
 
-# Compile shaders
-find_program(GLSLC_FOUND glslc)
-if(GLSLC_FOUND)
-	set(_SHADER_BINARIES)
+# Match the lab4 branch: compile shaders in shaders/ and run from the project root.
+find_program(GLSLC_EXECUTABLE NAMES glslc HINTS "$ENV{VULKAN_SDK}/bin" REQUIRED)
 
-	macro(compile_shader SHADER_FILE)
-		set(SHADER_SOURCE ${CMAKE_SOURCE_DIR}/shaders/${SHADER_FILE})
-		set(SHADER_BINARY ${SHADER_FILE}.spv)
-		set(SHADER_BINARY_PATH ${CMAKE_SOURCE_DIR}/shaders/${SHADER_BINARY})
-
-		add_custom_command(
-			OUTPUT ${SHADER_BINARY_PATH}
-			COMMAND glslc ${SHADER_SOURCE} -o ${SHADER_BINARY_PATH}
-			DEPENDS ${SHADER_SOURCE}
-			COMMENT "Compiling ${SHADER_FILE} shader"
-		)
-
-		list(APPEND _SHADER_BINARIES ${SHADER_BINARY_PATH})
-	endmacro()
-
-	compile_shader(cylinder.vert)
-	compile_shader(cylinder.frag)
-	compile_shader(shadowmapping.vert)
-
-	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
-	add_dependencies(${PROJECT_NAME} shaders)
-endif()
+set(SHADER_BINARIES)
+foreach(SHADER IN ITEMS cylinder.vert cylinder.frag shadowmapping.vert)
+	set(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}")
+	set(BINARY "${SOURCE}.spv")
+	add_custom_command(
+		OUTPUT "${BINARY}"
+		COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 "${SOURCE}" -o "${BINARY}"
+		DEPENDS "${SOURCE}"
+		VERBATIM
+	)
+	list(APPEND SHADER_BINARIES "${BINARY}")
+endforeach()
+add_custom_target(shaders DEPENDS ${SHADER_BINARIES})
+add_dependencies(${PROJECT_NAME} shaders)
+set_target_properties(${PROJECT_NAME} PROPERTIES VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

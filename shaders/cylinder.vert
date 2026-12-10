@@ -19,6 +19,7 @@ layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     float _pad3;
     uint point_light_count;
     uint spot_light_count;
+    mat4 light_view_projection;
 } scene_uniforms;
 
 layout(std140, set = 1, binding = 0) uniform ModelUniform {

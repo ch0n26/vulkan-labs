@@ -3,11 +3,11 @@
 
 #include <iostream>
 
-#define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
 #include <imgui.h>
 #include <backends/imgui_impl_glfw.h>
+#include <backends/imgui_impl_vulkan.h>
 
 #include "graphics_internal.hpp"
 #include "application.hpp"
@@ -17,7 +17,7 @@ namespace {
 constexpr int32_t default_window_width = 1280;
 constexpr int32_t default_window_height = 720;
 
-constexpr char default_window_title[] = "Vulkan Starter App";
+constexpr char default_window_title[] = "Lab 4 - Shadow Mapping";
 
 GLFWwindow* glfw_window;
 
@@ -69,6 +69,7 @@ int main() {
 	if (!application::initialize()) {
 		std::cerr << "Failed to initialize application\n";
 		status = EXIT_FAILURE;
+		application::shutdown();
 		goto err_application_init;
 	}
 
@@ -76,13 +77,31 @@ int main() {
 		const double time = glfwGetTime();
 
 		glfwPollEvents();
+		if (glfwWindowShouldClose(glfw_window) ||
+		    (glfwGetKey(glfw_window, GLFW_KEY_ESCAPE) == GLFW_PRESS && !ImGui::GetIO().WantCaptureKeyboard)) {
+			break;
+		}
+		int width, height;
+		glfwGetFramebufferSize(glfw_window, &width, &height);
+		if (width == 0 || height == 0) {
+			glfwWaitEvents();
+			continue;
+		}
+
+		// The application updates shared mapped buffers after the previous frame finishes.
+		const graphics::internal::FrameData fd = graphics::internal::prepare();
+		if (fd.command_buffer == VK_NULL_HANDLE) {
+			status = EXIT_FAILURE;
+			break;
+		}
+
+		ImGui_ImplVulkan_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 
 		ImGui::NewFrame();
 		application::update(time);
 		ImGui::Render();
 
-		graphics::internal::FrameData fd = graphics::internal::prepare();
 		application::render(fd);
 		graphics::internal::submitAndPresent();
 	}
@@ -99,5 +118,5 @@ err_imgui_init:
 err_null_window:
 	glfwTerminate();
 
-	return 0;
+	return status;
 }
